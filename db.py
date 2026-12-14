@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
 
 DB_PATH = Path(__file__).parent / "data" / "jobs.db"
 
@@ -28,6 +31,14 @@ DEFAULT_SETTINGS = {
     "api_distance_miles": 25,
     "email_senders": [], # Empty means all senders are allowed
     "email_days_back": 3,
+}
+
+
+# Query-string params that are pure tracking and should affect deduplication
+TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "trk", "trkid", "refid", "trackingid", "src", "source", "ref", "eid",
+    "lipi", "midtoken", "midsig", "otptoken", "alertid", "from", "tk",
 }
 
 SCHEMA = """
@@ -111,3 +122,64 @@ def save_settings(values: dict) -> None:
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 (key, json.dumps(value)),
             )
+
+
+# Jobs
+def normalise_url(url: str) -> str:
+    if not url:
+        return ""
+    
+    parts = urlsplit(url.strip())
+    query = [
+        (k, v) for k, v in parse_qsl(parts.query) if k.lower() not in TRACKING_PARAMS
+        ]
+    return urlunsplit((
+        parts.scheme.lower(), 
+        parts.netloc.lower(), 
+        parts.path.rstrip('/'), 
+        urlencode(query), 
+        ""
+        ))
+
+
+def fingerprint(title: str, company: str, url: str = "") -> str:
+    """ Same job seen via email + API should collapse into one entry. 
+    Use a fingerprint to identify duplicates.
+    title + company is primary key; URL is used only when company is unknown
+    """
+
+    title = " ".join(title.lower().split())
+    company = " ".join((company or "").lower().split())
+    basis = f"{title}|{company}" if company else f"{title}|{normalise_url(url)}"
+    return hashlib.sha1(basis.encode()).hexdigest()
+
+
+def upsert_job(job: dict) -> tuple[int, bool]:
+    """ Insert a job if new. Returns (id, created). Fills blanks on existing rows. """
+
+    fp = fingerprint(job["title"], job.get("company", ""), job.get("url", ""))
+    ts = now_iso()
+    with connect() as c:
+        row = c.execute("SELECT * FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
+        if row:
+            # Fill in anything we didn't know before, never overwrite user data
+            fills = {k: v for k, v in job.items()
+                     if k in ("location", "salary_min", "salary_max", "salary_text",
+                              "url", "description", "posted_at")
+                     and v and not row[k]}
+            if fills:
+                sets = ", ".join(f"{k}=?" for k in fills)
+                c.execute(f"UPDATE jobs SET {sets}, updated_at=? WHERE id=?",
+                          (*fills.values(), ts, row["id"]))
+            return row["id"], False
+        cols = ["fingerprint", "title", "company", "location", "salary_min", "salary_max",
+                "salary_text", "url", "description", "source", "posted_at", "score",
+                "score_notes", "found_at", "updated_at"]
+        vals = [fp, job["title"], job.get("company", ""), job.get("location", ""),
+                job.get("salary_min"), job.get("salary_max"), job.get("salary_text", ""),
+                job.get("url", ""), job.get("description", ""), job.get("source", ""),
+                job.get("posted_at", ""), job.get("score", 0), job.get("score_notes", ""),
+                ts, ts]
+        cur = c.execute(f"INSERT INTO jobs({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
+        return cur.lastrowid, True
+
