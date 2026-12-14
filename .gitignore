@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Job Flow local data (database, Outlook sign-in token)
+data/
