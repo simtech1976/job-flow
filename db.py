@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import os
+#import sqlite3 # Used for testing with local SQLite database
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path # Used for testing with local SQLite database
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
+import psycopg
+from psycopg.rows import dict_row
 
-DB_PATH = Path(__file__).parent / "data" / "jobs.db"
+# DB_PATH = Path(__file__).parent / "data" / "jobs.db" # Used for testing with local SQLite database
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 STATUSES = [
     "new", "interested", "applied", "interview", "offer", "rejected" , "ignored"
@@ -41,29 +45,53 @@ TRACKING_PARAMS = {
     "lipi", "midtoken", "midsig", "otptoken", "alertid", "from", "tk",
 }
 
+# SCHEMA = """
+#    CREATE TABLE IF NOT EXISTS jobs (
+#    id              INTEGER     PRIMARY KEY     AUTOINCREMENT,
+#    fingerprint     TEXT        UNIQUE          NOT NULL,
+#    title           TEXT        NOT NULL,
+#    company         TEXT        DEFAULT '',
+#    location        TEXT        DEFAULT '',
+#    salary_min      REAL,
+#    salary_max      REAL,
+#    salary_text     REAL,
+#    url             TEXT        DEFAULT '',
+#    description     TEXT        DEFAULT '',
+#    source          TEXT        DEFAULT '',
+#    status          TEXT        DEFAULT 'new',
+#    score           REAL        DEFAULT 0,
+#    score_notes     TEXT        DEFAULT '',
+#    notes           TEXT        DEFAULT '',
+#    posted_at       TEXT        DEFAULT '',
+#    found_at        TEXT        NOT NULL,
+#    updated_at      TEXT        NOT NULL,
+#    applied_at      TEXT        DEFAULT '',
+#    details_fetched INTEGER     DEFAULT 0
+#    );
+
 SCHEMA = """
-    CREATE TABLE IF NOT EXISTS jobs (
-    id              INTEGER     PRIMARY KEY     AUTOINCREMENT,
-    fingerprint     TEXT        UNIQUE          NOT NULL,
-    title           TEXT        NOT NULL,
-    company         TEXT        DEFAULT '',
-    location        TEXT        DEFAULT '',
-    salary_min      REAL,
-    salary_max      REAL,
-    salary_text     REAL,
-    url             TEXT        DEFAULT '',
-    description     TEXT        DEFAULT '',
-    source          TEXT        DEFAULT '',
-    status          TEXT        DEFAULT 'new',
-    score           REAL        DEFAULT 0,
-    score_notes     TEXT        DEFAULT '',
-    notes           TEXT        DEFAULT '',
-    posted_at       TEXT        DEFAULT '',
-    found_at        TEXT        NOT NULL,
-    updated_at      TEXT        NOT NULL,
-    applied_at      TEXT        DEFAULT '',
-    details_fetched INTEGER     DEFAULT 0
-    );
+CREATE TABLE IF NOT EXISTS jobs (
+    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    fingerprint   TEXT UNIQUE NOT NULL,
+    title         TEXT NOT NULL,
+    company       TEXT DEFAULT '',
+    location      TEXT DEFAULT '',
+    salary_min    DOUBLE PRECISION,
+    salary_max    DOUBLE PRECISION,
+    salary_text   TEXT DEFAULT '',
+    url           TEXT DEFAULT '',
+    description   TEXT DEFAULT '',
+    source        TEXT DEFAULT '',
+    status        TEXT DEFAULT 'new',
+    score         DOUBLE PRECISION DEFAULT 0,
+    score_notes   TEXT DEFAULT '',
+    notes         TEXT DEFAULT '',
+    posted_at     TEXT DEFAULT '',
+    found_at      TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    applied_at    TEXT DEFAULT '',
+    details_fetched INTEGER DEFAULT 0
+);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(score);
@@ -88,11 +116,28 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Local for SQlite testing
+#@contextmanager
+#def connect():
+#    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+#    conn = sqlite3.connect(DB_PATH)
+#    conn.row_factory = sqlite3.Row
+#    try:
+#        yield conn
+#        conn.commit()
+#    finally:
+#        conn.close()
+
+#def init_db() -> None:
+#    with connect() as c:
+#        c.executescript(SCHEMA)
+
+
 @contextmanager
 def connect():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set — add it as a Codespaces secret")
+    conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
     try:
         yield conn
         conn.commit()
@@ -102,7 +147,9 @@ def connect():
 
 def init_db() -> None:
     with connect() as c:
-        c.executescript(SCHEMA)
+        for statement in SCHEMA.split(";"):
+            if statement.strip():
+                c.execute(statement)
 
 
 # Settings
