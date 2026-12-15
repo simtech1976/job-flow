@@ -183,3 +183,78 @@ def upsert_job(job: dict) -> tuple[int, bool]:
         cur = c.execute(f"INSERT INTO jobs({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
         return cur.lastrowid, True
 
+
+def update_job(job_id: int, **fields) -> None:
+    if not fields:
+        return
+    
+    fields["updated_at"] = now_iso()
+    if fields.get("status") == "applied":
+        fields.setdefault("applied_at", now_iso())
+    sets = ", ".join(f"{k}=?" for k in fields)
+    with connect() as c:
+        c.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*fields.values(), job_id))
+
+
+def get_job(job_id: int) -> dict | None:
+    with connect() as c:
+        row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_jobs(statuses: list[str] | None = None, min_score: float | None = None, 
+    search: str = "", limit: int = 1000) -> list[dict]:
+
+    sql, args = "SELECT * FROM jobs WHERE 1=1", []
+    if statuses:
+        sql += f" AND status IN ({','.join('?'*len(statuses))})"
+        args += statuses
+    if min_score is not None:
+        sql += " AND score >= ?"
+        args.append(min_score)
+    if search:
+        sql += " AND (title LIKE ? or company LIKE ? or location LIKE ? or description LIKE ?)"
+        args += [f"%{search}%"] * 4
+    sql += " ORDER BY score DESC, found_at DESC LIMIT ?"
+    args.append(limit)
+    with connect() as c:
+        return [dict(r) for r in c.execute(sql, args)]
+
+
+def status_counts() -> dict:
+    with connect() as c:
+        rows = c.execute("SELECT status, COUNT(*) n FROM jobs GROUP by status").fetchall()
+    counts = {s: 0 for s in STATUSES}
+    counts.update({r["status"]: r["n"] for r in rows})
+    return counts
+
+
+def delete_jobs(job_id: int) -> None:
+    with connect() as c:
+        c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
+    
+# Emails
+def email_seen(message_id: str) -> bool:
+    with connect() as c:
+        return c.execute("SELECT 1 FROM emails WHERE message_id=?", (message_id,)).fetchone() is not None
+
+
+def mark_email(
+    message_id: str, subject: str, sender: str, received_at: str,
+    jobs_found: int) -> None:
+
+    with connect() as c:
+        c.execute(
+            "INSERT or REPLACE INTO emails VALUES(?,?,?,?,?,?)",
+            (message_id, subject, sender, received_at, jobs_found, now_iso()),
+        )
+
+
+def email_stats() -> list[dict]:
+    with connect() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT sender, COUNT(*) emails, SUM(jobs_found) jobs FROM emails "
+            "GROUP BY sender ORDER BY emails DESC"
+        )]
+
