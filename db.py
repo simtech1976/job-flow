@@ -118,7 +118,7 @@ def save_settings(values: dict) -> None:
     with connect() as c:
         for key, value in values.items():
             c.execute(
-                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "INSERT INTO settings (key, value) VALUES (%s, %s) "
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 (key, json.dumps(value)),
             )
@@ -160,7 +160,7 @@ def upsert_job(job: dict) -> tuple[int, bool]:
     fp = fingerprint(job["title"], job.get("company", ""), job.get("url", ""))
     ts = now_iso()
     with connect() as c:
-        row = c.execute("SELECT * FROM jobs WHERE fingerprint=?", (fp,)).fetchone()
+        row = c.execute(f"SELECT * FROM jobs WHERE fingerprint=%s", (fp,)).fetchone()
         if row:
             # Fill in anything we didn't know before, never overwrite user data
             fills = {k: v for k, v in job.items()
@@ -168,10 +168,11 @@ def upsert_job(job: dict) -> tuple[int, bool]:
                               "url", "description", "posted_at")
                      and v and not row[k]}
             if fills:
-                sets = ", ".join(f"{k}=?" for k in fills)
-                c.execute(f"UPDATE jobs SET {sets}, updated_at=? WHERE id=?",
+                sets = ", ".join(f"{k}=%s" for k in fills)
+                c.execute(f"UPDATE jobs SET {sets}, updated_at=%s WHERE id=%s",
                           (*fills.values(), ts, row["id"]))
             return row["id"], False
+
         cols = ["fingerprint", "title", "company", "location", "salary_min", "salary_max",
                 "salary_text", "url", "description", "source", "posted_at", "score",
                 "score_notes", "found_at", "updated_at"]
@@ -180,8 +181,12 @@ def upsert_job(job: dict) -> tuple[int, bool]:
                 job.get("url", ""), job.get("description", ""), job.get("source", ""),
                 job.get("posted_at", ""), job.get("score", 0), job.get("score_notes", ""),
                 ts, ts]
-        cur = c.execute(f"INSERT INTO jobs({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
-        return cur.lastrowid, True
+
+        placeholders = ", ".join(["%s"] * len(cols))
+        cur = c.execute(
+            f"INSERT INTO jobs({', '.join(cols)}) VALUES({placeholders}) RETURNING id", vals)
+        return cur.fetchone()["id"], True 
+
 
 
 def update_job(job_id: int, **fields) -> None:
@@ -191,14 +196,14 @@ def update_job(job_id: int, **fields) -> None:
     fields["updated_at"] = now_iso()
     if fields.get("status") == "applied":
         fields.setdefault("applied_at", now_iso())
-    sets = ", ".join(f"{k}=?" for k in fields)
+    sets = ", ".join(f"{k}=%s" for k in fields)
     with connect() as c:
-        c.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*fields.values(), job_id))
+        c.execute(f"UPDATE jobs SET {sets} WHERE id=%s", (*fields.values(), job_id))
 
 
 def get_job(job_id: int) -> dict | None:
     with connect() as c:
-        row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        row = c.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
         return dict(row) if row else None
 
 
@@ -207,15 +212,15 @@ def list_jobs(statuses: list[str] | None = None, min_score: float | None = None,
 
     sql, args = "SELECT * FROM jobs WHERE 1=1", []
     if statuses:
-        sql += f" AND status IN ({','.join('?'*len(statuses))})"
-        args += statuses
+        sql += " AND status = ANY(%s)"
+        args.append(statuses)
     if min_score is not None:
-        sql += " AND score >= ?"
+        sql += " AND score >= %s"
         args.append(min_score)
     if search:
-        sql += " AND (title LIKE ? or company LIKE ? or location LIKE ? or description LIKE ?)"
+        sql += " AND (title ILIKE %s OR company ILIKE %s OR location ILIKE %s OR description ILIKE %s)"
         args += [f"%{search}%"] * 4
-    sql += " ORDER BY score DESC, found_at DESC LIMIT ?"
+    sql += " ORDER BY score DESC, found_at DESC LIMIT %s"
     args.append(limit)
     with connect() as c:
         return [dict(r) for r in c.execute(sql, args)]
@@ -231,22 +236,22 @@ def status_counts() -> dict:
 
 def delete_jobs(job_id: int) -> None:
     with connect() as c:
-        c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+        c.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
 
     
 # Emails
 def email_seen(message_id: str) -> bool:
     with connect() as c:
-        return c.execute("SELECT 1 FROM emails WHERE message_id=?", (message_id,)).fetchone() is not None
+        return c.execute("SELECT 1 FROM emails WHERE message_id=%s", (message_id,)).fetchone() is not None
 
 
-def mark_email(
-    message_id: str, subject: str, sender: str, received_at: str,
-    jobs_found: int) -> None:
-
+def mark_email(message_id: str, subject: str, sender: str, received_at: str, jobs_found: int) -> None:
     with connect() as c:
         c.execute(
-            "INSERT or REPLACE INTO emails VALUES(?,?,?,?,?,?)",
+            "INSERT INTO emails(message_id, subject, sender, received_at, jobs_found, processed_at) "
+            "VALUES(%s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT(message_id) DO UPDATE SET jobs_found=excluded.jobs_found, "
+            "processed_at=excluded.processed_at",
             (message_id, subject, sender, received_at, jobs_found, now_iso()),
         )
 
